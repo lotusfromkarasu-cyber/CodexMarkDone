@@ -1,6 +1,6 @@
 {
   "name": "codex-markdone",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Local-first Codex Desktop reader with selection-aware Markdown and Word equation copying.",
   "author": {
     "name": "Local developer"

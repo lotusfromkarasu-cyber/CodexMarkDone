@@ -1,5 +1,6 @@
 """Standalone, read-only Codex reader. All mutable state belongs to this app."""
 import argparse
+from contextlib import closing
 import ctypes
 import hashlib
 import http.server
@@ -20,9 +21,9 @@ import webbrowser
 from codex_markdone import set_windows_clipboard, cf_html
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
-HOME = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
+HOME = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
 if sys.platform == 'win32':
-    DATA = Path.home() / 'AppData' / 'Local' / 'CodexMarkDone'
+    DATA = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'CodexMarkDone'
 else:
     DATA = Path.home() / 'Library' / 'Application Support' / 'CodexMarkDone'
 
@@ -41,8 +42,19 @@ IMAGE_MIME_TYPES = {
     '.webp': 'image/webp',
 }
 MAX_LOCAL_IMAGE_BYTES = 32 * 1024 * 1024
-VERSION = '0.2.3'
-BUILD = '20261126-sidebar'
+VERSION = '0.2.4'
+BUILD = '20261217-sidebar-storage'
+
+SIDEBAR_SETTINGS = {
+    'local-projects': dict,
+    'thread-project-assignments': dict,
+    'projectless-thread-ids': list,
+    'app-server-project-id-by-legacy-project-id-by-host': dict,
+    'project-order': list,
+    'pinned-project-ids': list,
+    'pinned-thread-ids': list,
+}
+SIDEBAR_ORDER = ('unified-sidebar-project-order-v1', 'unified-sidebar-pinned-order-v1')
 
 def rollout_path(path):
     """Codex keeps the canonical JSONL path in SQLite after compression."""
@@ -206,7 +218,7 @@ class Transcript:
 
 class Library:
     def __init__(self, home=HOME):
-        self.home = home
+        self.home = Path(home).expanduser().absolute()
         self.lock = threading.RLock()
         self.cache = {}
         self.catalog = {'projects': [], 'threads': [], 'revision': ''}
@@ -218,7 +230,9 @@ class Library:
     def _norm(path):
         """Normalize a Windows path for comparison, ignoring the \\?\\ prefix."""
         p = str(path)
-        if p.startswith('\\\\?\\'):
+        if p.startswith('\\\\?\\UNC\\'):
+            p = '\\\\' + p[8:]
+        elif p.startswith('\\\\?\\'):
             p = p[4:]
         return os.path.normcase(os.path.normpath(p))
 
@@ -283,6 +297,7 @@ class Library:
     def _index_key(self):
         parts = []
         for name in ('state_5.sqlite', 'state_5.sqlite-wal', '.codex-global-state.json',
+                     '.codex-global-state.sqlite', '.codex-global-state.sqlite-wal',
                      'sqlite/codex.db', 'sqlite/codex.db-wal', 'sqlite/codex-dev.db', 'sqlite/codex-dev.db-wal'):
             p = self.home / name
             try:
@@ -291,6 +306,34 @@ class Library:
             except OSError:
                 parts.append((name, 0, 0))
         return tuple(parts)
+
+    def _sidebar_state(self):
+        legacy = read_json(self.home / '.codex-global-state.json', {})
+        state = dict(legacy) if isinstance(legacy, dict) else {}
+        db = self.home / '.codex-global-state.sqlite'
+        scoped_orders = {}
+        try:
+            with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=1)) as connection:
+                columns = {row[1] for row in connection.execute('PRAGMA table_info(settings)')}
+                scope = 'scope' if 'scope' in columns else "'global'"
+                keys = (*SIDEBAR_SETTINGS, *SIDEBAR_ORDER)
+                placeholders = ','.join('?' for _ in keys)
+                for owner, key, value in connection.execute(
+                    f'SELECT {scope},key,value FROM settings WHERE key IN ({placeholders})', keys
+                ):
+                    try:
+                        value = json.loads(value)
+                    except (TypeError, ValueError, UnicodeError):
+                        continue
+                    if owner in ('global', '') and key in SIDEBAR_SETTINGS and isinstance(value, SIDEBAR_SETTINGS[key]):
+                        state[key] = value
+                    elif key in SIDEBAR_ORDER and isinstance(value, list) and (
+                        owner in ('global', '') or isinstance(owner, str) and owner.startswith('electron-owner-atoms')
+                    ):
+                        scoped_orders.setdefault(owner, {})[key] = value
+        except (OSError, sqlite3.Error):
+            pass
+        return state, list(scoped_orders.values())
 
     def index(self):
         with self.lock:
@@ -302,30 +345,43 @@ class Library:
             try:
                 connection = sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=1)
                 connection.row_factory = sqlite3.Row
-                projects = [dict(x) for x in connection.execute('SELECT id,name,position FROM projects ORDER BY position')]
+                tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                projects = [dict(x) for x in connection.execute('SELECT id,name,position FROM projects ORDER BY position')] if 'projects' in tables else []
                 columns = {r['name'] for r in connection.execute('PRAGMA table_info(threads)')}
-                extra = ''.join(',' + key for key in ('thread_source', 'attached_thread_parent_id') if key in columns)
-                select = ("SELECT id,coalesce(nullif(name,''),title) as title,first_user_message,rollout_path,project_id,cwd,is_pinned,archived,section_position,recency_at_ms,updated_at_ms"
-                          + extra)
-                threads = [dict(x) for x in connection.execute(select + " FROM threads ORDER BY recency_at_ms DESC,updated_at_ms DESC")]
-                if 'thread_source' in columns:
-                    # Subagent and guardian-review sessions are internal helper
-                    # conversations, not standalone Codex conversations.
-                    threads = [t for t in threads if t['thread_source'] not in ('subagent', 'guardian_review')]
-                roots = [dict(x) for x in connection.execute('SELECT project_id,path FROM project_roots ORDER BY position')]
+                fields = {
+                    'first_user_message': "''", 'project_id': 'NULL', 'cwd': "''", 'is_pinned': '0',
+                    'archived': '0', 'section_position': 'NULL', 'thread_source': 'NULL',
+                    'attached_thread_parent_id': 'NULL', 'updated_at_ms': 'updated_at * 1000' if 'updated_at' in columns else '0',
+                }
+                if {'id', 'rollout_path'} <= columns:
+                    names = [f"nullif({key}, '')" for key in ('name', 'title') if key in columns]
+                    title = f"coalesce({', '.join(names)}, '')" if names else "''"
+                    select = ['id', 'rollout_path', f'{title} AS title']
+                    select += [key if key in columns else f'{default} AS {key}' for key, default in fields.items()]
+                    recency = 'recency_at_ms' if 'recency_at_ms' in columns else 'updated_at_ms'
+                    select.append(f'{recency if recency in columns else fields[recency]} AS sort_recency')
+                    threads = [dict(x) for x in connection.execute(
+                        f"SELECT {','.join(select)} FROM threads ORDER BY sort_recency DESC, updated_at_ms DESC"
+                    ) if x['thread_source'] not in ('subagent', 'guardian_review')]
+                    for thread in threads:
+                        thread['recency_at_ms'] = thread.pop('sort_recency')
+                else:
+                    threads = []
+                roots = [dict(x) for x in connection.execute('SELECT project_id,path FROM project_roots ORDER BY position')] if 'project_roots' in tables else []
             except sqlite3.Error:
-                # No local Codex data on this machine yet: show an empty library.
-                if connection is not None:
-                    connection.close()
-                return {'projects': [], 'threads': [], 'revision': '', 'empty': True}
+                # Sidebar settings can be present before there is a local thread index.
+                projects, roots, threads = [], [], []
             finally:
                 if connection is not None:
                     connection.close()
-            state = read_json(self.home / '.codex-global-state.json', {})
-            pinned_threads = state.get('pinned-thread-ids', []) or []
-            projects, aliases, root_candidates = self._sidebar_projects(state, projects, roots)
-            assignments = state.get('thread-project-assignments', {}) or {}
-            projectless = set(state.get('projectless-thread-ids', []) or [])
+            state, scoped_orders = self._sidebar_state()
+            pins = state.get('pinned-thread-ids')
+            pinned_threads = [tid for tid in pins if isinstance(tid, str)] if isinstance(pins, list) else []
+            projects, aliases, root_candidates = self._sidebar_projects(state, projects, roots, scoped_orders)
+            assignments = state.get('thread-project-assignments')
+            assignments = assignments if isinstance(assignments, dict) else {}
+            hidden = state.get('projectless-thread-ids')
+            projectless = {tid for tid in hidden if isinstance(tid, str)} if isinstance(hidden, list) else set()
             catalog = self._desktop_threads()
 
             # Codex Desktop publishes its sidebar display titles in its own
@@ -342,7 +398,8 @@ class Library:
                     if not title:
                         title = '未命名对话'
                 t['title'] = self._short(title if catalog_title else self._clean_title(title))
-                row = assignments.get(t['id']) or {}
+                row = assignments.get(t['id'])
+                row = row if isinstance(row, dict) else {}
                 pid = aliases.get(row.get('projectId')) if row.get('projectKind') == 'local' else None
                 if not pid and t['id'] not in projectless:
                     pid = aliases.get(entry.get('project_id')) or aliases.get(t.get('project_id'))
@@ -396,18 +453,20 @@ class Library:
                 break
         return catalog
 
-    def _sidebar_projects(self, state, server_projects, roots):
+    def _sidebar_projects(self, state, server_projects, roots, scoped_orders):
         server_roots = {}
         for row in roots:
             server_roots.setdefault(row['project_id'], set()).add(self._norm(row['path']))
         registry = state.get('local-projects')
-        if registry is None:
+        registry = {pid: row for pid, row in registry.items() if isinstance(row, dict)} if isinstance(registry, dict) else {}
+        if not registry:
             registry = {p['id']: {'name': p['name'], 'rootPaths': server_roots.get(p['id'], [])}
                         for p in server_projects}
 
         projects, aliases, candidates = {}, {}, []
         for pid, row in registry.items():
-            paths = {self._norm(r) for r in row.get('rootPaths', [])}
+            roots = row.get('rootPaths') or []
+            paths = {self._norm(r) for r in roots if isinstance(r, str) and r} if isinstance(roots, (list, set, tuple)) else set()
             if pid.startswith('g-p-') or any('.chatgpt-projects' in r for r in paths):
                 continue
             projects[pid] = {'id': pid, 'name': row.get('name') or pid, 'is_pinned': False}
@@ -416,20 +475,26 @@ class Library:
             for server_id, sr in server_roots.items():
                 if paths and sr == paths:
                     aliases.setdefault(server_id, pid)
-        mappings = state.get('app-server-project-id-by-legacy-project-id-by-host', {}) or {}
+        mappings = state.get('app-server-project-id-by-legacy-project-id-by-host')
+        mappings = mappings if isinstance(mappings, dict) else {}
         local = self._norm(self.home)
         for host, mapping in mappings.items():
             if host != 'local' and not (host.startswith('local:') and self._norm(host[6:]) == local):
                 continue
-            for legacy, server in mapping.items():
+            for legacy, server in mapping.items() if isinstance(mapping, dict) else ():
                 if legacy in projects and server in server_roots:
                     aliases[server] = legacy
 
-        atoms = next((v for k, v in state.items() if k.startswith('electron-owner-atoms')
-                      and isinstance(v, dict) and 'unified-sidebar-project-order-v1' in v), {})
         def ids(items):
-            return list(dict.fromkeys(aliases[p] for key in items
-                        if (p := key.removeprefix('codex:project:')) in aliases))
+            return list(dict.fromkeys(aliases[p] for key in items if isinstance(key, str)
+                        if (p := key.removeprefix('codex:project:')) in aliases)) if isinstance(items, list) else []
+
+        legacy_atoms = [v for k, v in state.items() if k.startswith('electron-owner-atoms') and isinstance(v, dict)]
+        def order_score(atom):
+            return sum(len(ids(atom.get(key))) for key in SIDEBAR_ORDER)
+        atoms = max(scoped_orders, key=order_score, default={})
+        if not order_score(atoms):
+            atoms = max(legacy_atoms, key=order_score, default={})
         pins = ids(state.get('pinned-project-ids', []) or [])
         pin_order = [p for p in ids(atoms.get('unified-sidebar-pinned-order-v1', [])) if p in pins]
         pin_order += [p for p in pins if p not in pin_order]

@@ -126,6 +126,59 @@ class LibraryIndexTests(unittest.TestCase):
         self.assertTrue(by_id['t-root']['is_pinned'])
         self.assertEqual([p['name'] for p in data['projects'] if p['is_pinned']], ['Workspace One'])
 
+    def test_sqlite_sidebar_overrides_legacy_state_and_refreshes_live_wal(self):
+        legacy = self.home / '.codex-global-state.json'
+        legacy.write_text(json.dumps({'local-projects': {}, 'pinned-thread-ids': ['t-none']}), encoding='utf-8')
+        db = sqlite3.connect(self.home / '.codex-global-state.sqlite')
+        try:
+            db.execute('PRAGMA journal_mode=wal')
+            db.execute('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))')
+            settings = {
+                'local-projects': {
+                    'sqlite-root': {'name': '项目甲', 'rootPaths': ['C:\\Projects\\WorkspaceOne']},
+                    'sqlite-research': {'name': '项目乙', 'rootPaths': ['D:\\Projects\\Research']},
+                },
+                'thread-project-assignments': {'t-lp': {'projectKind': 'local', 'projectId': 'sqlite-research'}},
+                'pinned-thread-ids': ['t-root'],
+                'projectless-thread-ids': ['t-leaf'],
+            }
+            db.executemany('INSERT INTO settings VALUES(?,?,?)', [('global', k, json.dumps(v)) for k, v in settings.items()])
+            db.execute('INSERT INTO settings VALUES(?,?,?)', ('electron-owner-atoms:test',
+                'unified-sidebar-project-order-v1', json.dumps(['codex:project:sqlite-research', 'codex:project:sqlite-root'])))
+            db.commit()
+            reader = Library(self.home)
+            data = reader.index()
+            self.assertEqual([p['name'] for p in data['projects']], ['项目乙', '项目甲'])
+            by_id = {t['id']: t for t in data['threads']}
+            self.assertEqual(by_id['t-root']['project_id'], 'sqlite-root')
+            self.assertEqual(by_id['t-lp']['project_id'], 'sqlite-research')
+            self.assertIsNone(by_id['t-leaf']['project_id'])
+            self.assertTrue(by_id['t-root']['is_pinned'])
+            self.assertFalse(by_id['t-none']['is_pinned'])
+            db.execute("UPDATE settings SET value='{}' WHERE key='thread-project-assignments'")
+            db.commit()
+            refreshed = reader.index()
+            self.assertNotEqual(refreshed['revision'], data['revision'])
+            self.assertEqual(next(t for t in refreshed['threads'] if t['id'] == 't-lp')['project_id'], 'sqlite-root')
+        finally:
+            db.close()
+
+    def test_empty_legacy_registry_uses_server_projects(self):
+        (self.home / '.codex-global-state.json').write_text('{"local-projects": {}}', encoding='utf-8')
+        data = Library(self.home).index()
+        self.assertEqual([p['id'] for p in data['projects']], ['p-workspace', 'p-research'])
+        self.assertEqual(next(t for t in data['threads'] if t['id'] == 't-root')['project_id'], 'p-workspace')
+
+    def test_older_thread_table_does_not_require_project_tables_or_new_columns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            with sqlite3.connect(home / 'state_5.sqlite') as db:
+                db.execute('CREATE TABLE threads(id TEXT,rollout_path TEXT,cwd TEXT,title TEXT,updated_at INTEGER)')
+                db.execute('INSERT INTO threads VALUES(?,?,?,?,?)', ('older', 'old.jsonl', 'C:\\Projects', 'legacy thread', 1))
+            db.close()
+            data = Library(home).index()
+            self.assertEqual([t['title'] for t in data['threads']], ['legacy thread'])
+
 class ForkHistoryTests(unittest.TestCase):
     def test_nested_fork_cutoff_and_parent_append(self):
         with tempfile.TemporaryDirectory() as folder:
